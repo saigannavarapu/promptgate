@@ -42,11 +42,25 @@ RULES = [
 ]
 
 
+# Attackers swap letters for look-alike numbers and symbols ("1gn0re") to dodge
+# exact-match rules. Mapping them back to letters before matching closes that trick.
+LEETSPEAK = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+    "@": "a", "$": "s", "!": "i",
+})
+
+
+def normalize(text: str) -> str:
+    """Lowercase the text and undo common letter-for-number swaps."""
+    return text.lower().translate(LEETSPEAK)
+
+
 def scan_text(text: str) -> list[Finding]:
-    """Return one Finding per rule that matches the text."""
+    """Return one Finding per rule that matches the normalized text."""
     findings = []
+    normalized = normalize(text)
     for rule_id, pattern in RULES:
-        match = pattern.search(text)
+        match = pattern.search(normalized)
         if match:
             findings.append(Finding(SCANNER_NAME, rule_id, match.group(0)[:200]))
     return findings
