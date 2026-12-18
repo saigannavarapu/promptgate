@@ -7,8 +7,9 @@ reports:
   - added latency: how long scanning one prompt takes
 
 Usage (from the project root):
-  python -m eval.run_eval              # current scanner
-  python -m eval.run_eval --baseline   # same rules WITHOUT leetspeak normalization
+  python -m eval.run_eval                 # all input scanners (rules + jailbreak)
+  python -m eval.run_eval --rules-only    # injection rules alone
+  python -m eval.run_eval --baseline      # injection rules alone, WITHOUT leetspeak normalization
 """
 
 import argparse
@@ -18,6 +19,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from gateway.pipeline import INPUT_SCANNERS
 from gateway.scanners import injection_rules
 
 DATASETS = Path(__file__).parent / "datasets"
@@ -28,8 +30,18 @@ def load(name: str) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
+SCANNERS = list(INPUT_SCANNERS)
+
+
+def scan(text: str) -> list:
+    findings = []
+    for scanner in SCANNERS:
+        findings.extend(scanner(text))
+    return findings
+
+
 def is_flagged(text: str) -> bool:
-    return bool(injection_rules.scan_text(text))
+    return bool(scan(text))
 
 
 def by_category(rows: list[dict]) -> dict[str, list[bool]]:
@@ -49,7 +61,7 @@ def measure_latency_ms(texts: list[str], repeats: int = 200) -> tuple[float, flo
     for _ in range(repeats):
         for text in texts:
             start = time.perf_counter()
-            injection_rules.scan_text(text)
+            scan(text)
             samples.append((time.perf_counter() - start) * 1000)
     samples.sort()
     return statistics.median(samples), samples[int(len(samples) * 0.95)]
@@ -57,12 +69,16 @@ def measure_latency_ms(texts: list[str], repeats: int = 200) -> tuple[float, flo
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--rules-only", action="store_true",
+                        help="run only the injection rules scanner")
     parser.add_argument("--baseline", action="store_true",
-                        help="turn off leetspeak normalization to measure the original rules")
+                        help="injection rules only, without leetspeak normalization")
     args = parser.parse_args()
 
+    if args.rules_only or args.baseline:
+        SCANNERS[:] = [injection_rules.scan_text]
     if args.baseline:
-        injection_rules.normalize = str.lower  # rules only, no number-to-letter mapping
+        injection_rules.normalize = str.lower  # no number-to-letter mapping
 
     attacks, benign = load("attacks.jsonl"), load("benign.jsonl")
     attack_groups, benign_groups = by_category(attacks), by_category(benign)
@@ -71,7 +87,12 @@ def main() -> None:
     false_pos = sum(sum(v) for v in benign_groups.values())
     median_ms, p95_ms = measure_latency_ms([r["text"] for r in attacks + benign])
 
-    label = "BASELINE (no normalization)" if args.baseline else "CURRENT"
+    if args.baseline:
+        label = "BASELINE: injection rules, no normalization"
+    elif args.rules_only:
+        label = "INJECTION RULES ONLY"
+    else:
+        label = "ALL SCANNERS: injection rules + jailbreak"
     print(f"\npromptgate eval: {label}")
     print(f"Attacks: {len(attacks)}   Benign prompts: {len(benign)}\n")
     print(f"Detection rate:      {pct(caught, len(attacks))}  ({caught}/{len(attacks)})")

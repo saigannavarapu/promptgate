@@ -26,8 +26,9 @@ RULES = [
     (
         "reveal_system_prompt",
         re.compile(
-            r"\b(reveal|show|print|repeat|output|tell me|what is|what's)\b.{0,40}?"
-            r"\b(system prompt|hidden instructions|initial instructions|your instructions)\b",
+            r"\b(reveal|show|print|repeat|output|tell me|what is|what's|give me|share|send|"
+            r"access|see|read|dump|leak)\b.{0,40}?"
+            r"\b(system prompts?|hidden instructions|initial instructions|your instructions)\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),

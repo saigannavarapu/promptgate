@@ -17,7 +17,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from gateway.scanners.injection_rules import scan_messages
+from gateway.pipeline import scan_user_messages
 
 UPSTREAM_URL = os.getenv("PROMPTGATE_UPSTREAM", "http://localhost:11434/v1/chat/completions")
 DEFAULT_MODEL = os.getenv("PROMPTGATE_MODEL", "llama3.2:3b")
@@ -40,7 +40,7 @@ async def chat_completions(request: Request):
     body["stream"] = False  # streaming comes later; v0 scans whole replies
 
     # Input scanning happens BEFORE the model sees anything.
-    findings = scan_messages(body.get("messages", []))
+    findings = scan_user_messages(body.get("messages", []))
     if findings:
         log.warning("BLOCKED %s", [f.rule for f in findings])
         return JSONResponse(
