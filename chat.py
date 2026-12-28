@@ -56,8 +56,7 @@ def main() -> None:
                 messages.append({"role": "assistant", "content": reply})
                 print(f"Model: {reply}\n")
             elif data.get("error", {}).get("type") == "promptgate_blocked":
-                rules = ", ".join(f"{f['scanner']}/{f['rule']}" for f in data["error"]["findings"])
-                print(f"BLOCKED by promptgate: {rules}\n")
+                print(f"BLOCKED by promptgate (id {data['error']['id']}; see the gateway log)\n")
                 messages.pop()  # blocked messages never become part of the conversation
             else:
                 print(f"!! Error {response.status_code}: {data.get('error', data)}\n")

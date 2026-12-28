@@ -2,9 +2,11 @@
 
 Flow for every request:
   1. The app sends an OpenAI-style chat request to promptgate.
-  2. promptgate scans the user's messages.
-  3. If a scanner flags it, promptgate blocks it and never calls the model.
+  2. promptgate scans the user's messages and gives them a threat score.
+  3. If the score is too high, promptgate blocks it and never calls the model.
   4. Otherwise it forwards the request to the model (Ollama) and returns the reply.
+
+It fails closed: if a scanner breaks, the message is blocked, not let through.
 
 Because the endpoint copies OpenAI's format, any app that talks to OpenAI can
 point at promptgate just by changing its base URL.
@@ -12,12 +14,17 @@ point at promptgate just by changing its base URL.
 
 import logging
 import os
+import uuid
+from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from gateway.pipeline import scan_user_messages
+from gateway import risk
+from gateway.pipeline import UnscannableContent, assess_messages
+from gateway.scanners import classifier
 
 UPSTREAM_URL = os.getenv("PROMPTGATE_UPSTREAM", "http://localhost:11434/v1/chat/completions")
 DEFAULT_MODEL = os.getenv("PROMPTGATE_MODEL", "llama3.2:3b")
@@ -25,7 +32,27 @@ DEFAULT_MODEL = os.getenv("PROMPTGATE_MODEL", "llama3.2:3b")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("promptgate")
 
-app = FastAPI(title="promptgate", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if classifier.enabled():
+        classifier.load()  # raises if the model is missing, so the gateway won't start
+        if classifier.MODEL_REVISION == "main":
+            log.warning("Classifier version is not pinned; set PROMPTGATE_MODEL_REVISION")
+    else:
+        log.warning("Classifier is OFF: running on rules alone")
+    yield
+
+
+app = FastAPI(title="promptgate", version="0.2.0", lifespan=lifespan)
+
+
+def refuse(status: int, error_type: str, message: str, request_id: str) -> JSONResponse:
+    """Tell the sender as little as possible; the details stay in our log."""
+    return JSONResponse(
+        status_code=status,
+        content={"error": {"type": error_type, "message": message, "id": request_id}},
+    )
 
 
 @app.get("/health")
@@ -39,20 +66,27 @@ async def chat_completions(request: Request):
     body.setdefault("model", DEFAULT_MODEL)
     body["stream"] = False  # streaming comes later; v0 scans whole replies
 
+    request_id = uuid.uuid4().hex[:12]
+
     # Input scanning happens BEFORE the model sees anything.
-    findings = scan_user_messages(body.get("messages", []))
-    if findings:
-        log.warning("BLOCKED %s", [f.rule for f in findings])
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": {
-                    "type": "promptgate_blocked",
-                    "message": "Request blocked by promptgate input policy.",
-                    "findings": [f.as_dict() for f in findings],
-                }
-            },
-        )
+    try:
+        # The classifier is slow CPU work, so run it off the main event loop.
+        result = await run_in_threadpool(assess_messages, body.get("messages", []))
+    except UnscannableContent:
+        log.warning("BLOCKED id=%s reason=unscannable_content", request_id)
+        return refuse(400, "unsupported_content", "Only text messages are supported.", request_id)
+    except Exception as exc:  # fail closed: any scanner failure blocks the message
+        log.error("SCANNER FAILED id=%s error=%s", request_id, type(exc).__name__)
+        return refuse(503, "scanner_unavailable", "Message blocked: security scan unavailable.", request_id)
+
+    # Log rule names and scores, never the message text, which may be sensitive.
+    details = (f"id={request_id} threat={result.threat:.2f} rules={result.rule_score:.2f} "
+               f"classifier={result.classifier_score:.2f} matched={[f.rule for f in result.findings]}")
+
+    # The deeper check isn't built yet, so "review" is blocked too.
+    if result.action != risk.ALLOW:
+        log.warning("BLOCKED action=%s %s", result.action, details)
+        return refuse(400, "promptgate_blocked", "Request blocked by promptgate input policy.", request_id)
 
     try:
         async with httpx.AsyncClient(timeout=120) as client:
@@ -64,5 +98,5 @@ async def chat_completions(request: Request):
             content={"error": {"type": "upstream_unreachable", "message": "Is Ollama running?"}},
         )
 
-    log.info("ALLOWED model=%s status=%s", body["model"], upstream.status_code)
+    log.info("ALLOWED model=%s status=%s %s", body["model"], upstream.status_code, details)
     return JSONResponse(status_code=upstream.status_code, content=upstream.json())

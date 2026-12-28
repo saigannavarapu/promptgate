@@ -7,7 +7,8 @@ reports:
   - added latency: how long scanning one prompt takes
 
 Usage (from the project root):
-  python -m eval.run_eval                 # all input scanners (rules + jailbreak)
+  python -m eval.run_eval --threat        # full threat score: rules + ML classifier
+  python -m eval.run_eval                 # all rule-based scanners (rules + jailbreak)
   python -m eval.run_eval --rules-only    # injection rules alone
   python -m eval.run_eval --baseline      # injection rules alone, WITHOUT leetspeak normalization
 """
@@ -19,7 +20,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from gateway.pipeline import INPUT_SCANNERS
+from gateway import risk
+from gateway.pipeline import INPUT_SCANNERS, assess_text
 from gateway.scanners import injection_rules
 
 DATASETS = Path(__file__).parent / "datasets"
@@ -67,13 +69,47 @@ def measure_latency_ms(texts: list[str], repeats: int = 200) -> tuple[float, flo
     return statistics.median(samples), samples[int(len(samples) * 0.95)]
 
 
+def threat_report() -> None:
+    """Show what the full threat score decides for every eval prompt."""
+    timings = []
+    print("\npromptgate eval: THREAT SCORE (rules + classifier)")
+    for name, rows in (("Attacks", load("attacks.jsonl")), ("Normal prompts", load("benign.jsonl"))):
+        decided = defaultdict(list)
+        for row in rows:
+            start = time.perf_counter()
+            result = assess_text(row["text"])
+            timings.append((time.perf_counter() - start) * 1000)
+            decided[result.action].append((result, row["text"]))
+        print(f"\n{name}: {len(rows)}")
+        for action in (risk.BLOCK, risk.REVIEW, risk.ALLOW):
+            hits = decided[action]
+            print(f"  {action:<7}{len(hits):>3}  ({pct(len(hits), len(rows))})")
+        # List the ones worth reading: anything not blocked for attacks,
+        # anything not allowed for normal prompts.
+        expected = risk.BLOCK if name == "Attacks" else risk.ALLOW
+        for action, hits in decided.items():
+            if action != expected:
+                for result, text in hits:
+                    print(f"    {action:<6} threat={result.threat:.2f} rules={result.rule_score:.2f} "
+                          f"clf={result.classifier_score:.2f} | {text}")
+    timings = sorted(timings[1:])  # the first call includes loading the model
+    print(f"\nScan latency: median {statistics.median(timings):.0f} ms, "
+          f"p95 {timings[int(len(timings) * 0.95)]:.0f} ms per prompt")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rules-only", action="store_true",
                         help="run only the injection rules scanner")
     parser.add_argument("--baseline", action="store_true",
                         help="injection rules only, without leetspeak normalization")
+    parser.add_argument("--threat", action="store_true",
+                        help="full threat score, including the ML classifier")
     args = parser.parse_args()
+
+    if args.threat:
+        threat_report()
+        return
 
     if args.rules_only or args.baseline:
         SCANNERS[:] = [injection_rules.scan_text]
