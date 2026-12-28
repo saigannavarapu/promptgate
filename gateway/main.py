@@ -4,7 +4,8 @@ Flow for every request:
   1. The app sends an OpenAI-style chat request to promptgate.
   2. promptgate scans the user's messages and gives them a threat score.
   3. If the score is too high, promptgate blocks it and never calls the model.
-  4. Otherwise it forwards the request to the model (Ollama) and returns the reply.
+  4. Otherwise it forwards the request to the model (Ollama).
+  5. promptgate checks the reply for leaks before returning it.
 
 It fails closed: if a scanner breaks, the message is blocked, not let through.
 
@@ -22,7 +23,7 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from gateway import deeper_check, risk
+from gateway import deeper_check, output_scan, risk
 from gateway.pipeline import UnscannableContent, assess_messages
 from gateway.scanners import classifier
 
@@ -68,7 +69,9 @@ async def health():
 async def chat_completions(request: Request):
     body = await request.json()
     body.setdefault("model", DEFAULT_MODEL)
-    body["stream"] = False  # streaming comes later; v0 scans whole replies
+    body["stream"] = False  # we can't take back text the user has already seen
+    body.pop("logprobs", None)  # these repeat the reply piece by piece, past our redaction
+    body.pop("top_logprobs", None)
 
     request_id = uuid.uuid4().hex[:12]
 
@@ -94,6 +97,9 @@ async def chat_completions(request: Request):
         log.warning("BLOCKED action=%s %s", result.action, details)
         return refuse(400, "promptgate_blocked", "Request blocked by promptgate input policy.", request_id)
 
+    original_messages = body.get("messages", [])
+    body["messages"], canary = output_scan.add_canary(original_messages)
+
     try:
         async with httpx.AsyncClient(timeout=120) as client:
             upstream = await client.post(UPSTREAM_URL, json=body)
@@ -104,5 +110,19 @@ async def chat_completions(request: Request):
             content={"error": {"type": "upstream_unreachable", "message": "Is Ollama running?"}},
         )
 
+    # Output scanning also fails closed: no scan, no reply.
+    try:
+        output = await run_in_threadpool(
+            output_scan.scan_reply, upstream.json(), original_messages, canary)
+    except Exception as exc:
+        log.error("OUTPUT SCAN FAILED id=%s error=%s", request_id, type(exc).__name__)
+        return refuse(503, "scanner_unavailable", "Reply blocked: security scan unavailable.", request_id)
+
+    if output.blocked_for:
+        log.warning("REPLY BLOCKED reason=%s %s", output.blocked_for, details)
+        return refuse(400, "promptgate_blocked", "Reply blocked by promptgate output policy.", request_id)
+    if output.redacted:
+        log.warning("REPLY REDACTED id=%s types=%s", request_id, dict(output.redacted))
+
     log.info("ALLOWED model=%s status=%s %s", body["model"], upstream.status_code, details)
-    return JSONResponse(status_code=upstream.status_code, content=upstream.json())
+    return JSONResponse(status_code=upstream.status_code, content=output.body)
