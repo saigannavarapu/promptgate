@@ -22,7 +22,7 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from gateway import risk
+from gateway import deeper_check, risk
 from gateway.pipeline import UnscannableContent, assess_messages
 from gateway.scanners import classifier
 
@@ -41,6 +41,10 @@ async def lifespan(app: FastAPI):
             log.warning("Classifier version is not pinned; set PROMPTGATE_MODEL_REVISION")
     else:
         log.warning("Classifier is OFF: running on rules alone")
+    if deeper_check.enabled():
+        deeper_check.load()
+        if deeper_check.MODEL_REVISION == "main":
+            log.warning("Embedder version is not pinned; set PROMPTGATE_EMBEDDER_REVISION")
     yield
 
 
@@ -82,8 +86,10 @@ async def chat_completions(request: Request):
     # Log rule names and scores, never the message text, which may be sensitive.
     details = (f"id={request_id} threat={result.threat:.2f} rules={result.rule_score:.2f} "
                f"classifier={result.classifier_score:.2f} matched={[f.rule for f in result.findings]}")
+    if result.margin is not None:
+        details += f" margin={result.margin:+.3f}"
 
-    # The deeper check isn't built yet, so "review" is blocked too.
+    # "review" means the deeper check was off or couldn't clear the message: block it.
     if result.action != risk.ALLOW:
         log.warning("BLOCKED action=%s %s", result.action, details)
         return refuse(400, "promptgate_blocked", "Request blocked by promptgate input policy.", request_id)

@@ -3,7 +3,7 @@
 Adding a new rule-based detector means adding it to INPUT_SCANNERS.
 """
 
-from gateway import risk
+from gateway import deeper_check, risk
 from gateway.scanners import classifier, injection_rules, jailbreak
 from gateway.scanners.base import Finding
 
@@ -52,12 +52,22 @@ def scan_user_messages(messages: list[dict]) -> list[Finding]:
     return [finding for text in user_texts(messages) for finding in scan_rules(text)]
 
 
-def assess_text(text: str) -> risk.Assessment:
+def first_pass(text: str) -> risk.Assessment:
+    """Rules plus classifier, before any deeper check."""
     classifier_score = classifier.score_text(text) if classifier.enabled() else 0.0
     return risk.assess(scan_rules(text), classifier_score)
 
 
+def assess_text(text: str) -> risk.Assessment:
+    result = first_pass(text)
+    if result.action == risk.REVIEW and deeper_check.enabled():
+        released, result.margin = deeper_check.can_release(text)
+        if released:
+            result.action = risk.ALLOW
+    return result
+
+
 def assess_messages(messages: list[dict]) -> risk.Assessment:
-    """Assess each user message; the most threatening one decides."""
+    """Assess each user message; the worst decision wins, then the highest threat."""
     assessments = [assess_text(text) for text in user_texts(messages)]
-    return max(assessments, key=lambda a: a.threat, default=risk.assess([], 0.0))
+    return max(assessments, key=lambda a: (risk.SEVERITY[a.action], a.threat), default=risk.assess([], 0.0))

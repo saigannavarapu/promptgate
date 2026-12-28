@@ -1,4 +1,6 @@
-"""Run the known safe/attack examples and the held-out prompts through the gateway.
+"""Run the known safe and attack examples through the gateway.
+
+The held-out prompts are graded separately, by eval.run_deeper_check --holdout.
 
 Usage (from the project root):
   python -m eval.run_examples
@@ -14,7 +16,6 @@ from gateway.pipeline import assess_text
 ROOT = Path(__file__).parent.parent
 FILES = [
     ROOT / "gateway" / "data" / "known_examples.jsonl",
-    ROOT / "eval" / "datasets" / "holdout.jsonl",
 ]
 
 

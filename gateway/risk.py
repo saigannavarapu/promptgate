@@ -33,6 +33,7 @@ REVIEW_AT = 0.3
 BLOCK_AT = 0.8
 
 ALLOW, REVIEW, BLOCK = "allow", "review", "block"
+SEVERITY = {ALLOW: 0, REVIEW: 1, BLOCK: 2}
 
 
 @dataclass
@@ -42,6 +43,7 @@ class Assessment:
     rule_score: float
     classifier_score: float
     findings: list[Finding] = field(default_factory=list)
+    margin: float | None = None  # set by the deeper check, when it runs
 
 
 def rule_weight(rule: str) -> float:
