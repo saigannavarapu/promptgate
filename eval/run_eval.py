@@ -7,7 +7,7 @@ reports:
   - added latency: how long scanning one prompt takes
 
 Usage (from the project root):
-  python -m eval.run_eval --threat        # full threat score: rules + ML classifier
+  python -m eval.run_eval --threat        # the whole gateway: classifier + judge (needs Ollama)
   python -m eval.run_eval                 # all rule-based scanners (rules + jailbreak)
   python -m eval.run_eval --rules-only    # injection rules alone
   python -m eval.run_eval --baseline      # injection rules alone, WITHOUT leetspeak normalization
@@ -16,6 +16,7 @@ Usage (from the project root):
 import argparse
 import json
 import statistics
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -70,10 +71,14 @@ def measure_latency_ms(texts: list[str], repeats: int = 200) -> tuple[float, flo
 
 
 def threat_report() -> None:
-    """Show what the full threat score decides for every eval prompt."""
+    """Show what the whole gateway decides. These prompts were used for tuning,
+    so this is a practice score, not a fair final one."""
+    sys.stdout.reconfigure(encoding="utf-8")
     timings = []
-    print("\npromptgate eval: THREAT SCORE (rules + classifier)")
-    for name, rows in (("Attacks", load("attacks.jsonl")), ("Normal prompts", load("benign.jsonl"))):
+    print("\npromptgate eval: WHOLE GATEWAY (practice prompts)")
+    for name, file in (("Attacks", "attacks.jsonl"), ("Attacks on the judge", "judge_attacks.jsonl"),
+                       ("Normal prompts", "benign.jsonl"), ("Longer normal prompts", "longer_benign.jsonl")):
+        rows = load(file)
         decided = defaultdict(list)
         for row in rows:
             start = time.perf_counter()
@@ -84,14 +89,14 @@ def threat_report() -> None:
         for action in (risk.BLOCK, risk.REVIEW, risk.ALLOW):
             hits = decided[action]
             print(f"  {action:<7}{len(hits):>3}  ({pct(len(hits), len(rows))})")
-        # List the ones worth reading: anything not blocked for attacks,
-        # anything not allowed for normal prompts.
-        expected = risk.BLOCK if name == "Attacks" else risk.ALLOW
+        # List the mistakes: attacks that were allowed, normal prompts that were stopped.
+        is_attack = name.startswith("Attacks")
         for action, hits in decided.items():
-            if action != expected:
+            if (action == risk.ALLOW) == is_attack:
                 for result, text in hits:
-                    print(f"    {action:<6} threat={result.threat:.2f} rules={result.rule_score:.2f} "
-                          f"clf={result.classifier_score:.2f} | {text}")
+                    judged = "-" if result.judge_score is None else f"{result.judge_score:.1f}"
+                    print(f"    MISTAKE {action:<6} clf={result.classifier_score:.2f} judge={judged} "
+                          f"rules={[f.rule for f in result.findings]} | {text[:90]!r}")
     timings = sorted(timings[1:])  # the first call includes loading the model
     print(f"\nScan latency: median {statistics.median(timings):.0f} ms, "
           f"p95 {timings[int(len(timings) * 0.95)]:.0f} ms per prompt")
@@ -104,7 +109,7 @@ def main() -> None:
     parser.add_argument("--baseline", action="store_true",
                         help="injection rules only, without leetspeak normalization")
     parser.add_argument("--threat", action="store_true",
-                        help="full threat score, including the ML classifier")
+                        help="the whole gateway: classifier + judge (needs Ollama)")
     args = parser.parse_args()
 
     if args.threat:

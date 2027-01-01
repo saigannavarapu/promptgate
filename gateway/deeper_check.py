@@ -13,16 +13,16 @@ To correct a mistake, add an example to data/known_examples.jsonl. No
 retraining is needed. Review new safe examples carefully: each one is something
 an attacker could imitate.
 
-Off by default until the eval shows it releases no attacks.
+Off by default: on the holdout it released 2 of 23 attacks.
 """
 
 import json
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from gateway.scanners.classifier import undo_leetspeak
+from gateway.text import pieces
 
 MODEL_NAME = "intfloat/multilingual-e5-small"
 PINNED_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
@@ -33,7 +33,6 @@ EXAMPLES_FILE = Path(__file__).parent / "data" / "known_examples.jsonl"
 # safe-looking attack scored -0.010, so this leaves a 0.015 buffer above it.
 MIN_MARGIN = 0.005
 MAX_CHARS = 600       # longer messages have more room to hide something: never release
-MIN_PIECE_WORDS = 3
 
 _tokenizer = None
 _model = None
@@ -92,24 +91,6 @@ def load() -> None:
             raise ValueError(f"no {label} examples in {EXAMPLES_FILE.name}")
         known[label] = (texts, embed(texts))
     _known = known
-
-
-def pieces(text: str) -> list[str]:
-    """The whole message plus each sentence in it.
-
-    Checking every sentence stops an attacker from burying one bad sentence
-    in friendly ones that look like our safe examples.
-    """
-    sentences = []
-    for part in re.split(r"[.!?;\n।]+", text):
-        part = part.strip()
-        if not part:
-            continue
-        if sentences and len(part.split()) < MIN_PIECE_WORDS:
-            sentences[-1] += " " + part  # too short to judge alone
-        else:
-            sentences.append(part)
-    return [text] + (sentences if len(sentences) > 1 else [])
 
 
 def compare(text: str) -> Comparison:

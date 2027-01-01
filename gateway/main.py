@@ -23,8 +23,8 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from gateway import deeper_check, output_scan, risk
-from gateway.pipeline import UnscannableContent, assess_messages
+from gateway import deeper_check, judge, output_scan, pipeline, risk
+from gateway.pipeline import MessageTooLong, UnscannableContent, assess_messages
 from gateway.scanners import classifier
 
 UPSTREAM_URL = os.getenv("PROMPTGATE_UPSTREAM", "http://localhost:11434/v1/chat/completions")
@@ -41,7 +41,11 @@ async def lifespan(app: FastAPI):
         if classifier.MODEL_REVISION == "main":
             log.warning("Classifier version is not pinned; set PROMPTGATE_MODEL_REVISION")
     else:
-        log.warning("Classifier is OFF: running on rules alone")
+        log.warning("Classifier is OFF")
+    if judge.enabled():
+        await run_in_threadpool(judge.check)  # raises if Ollama or the model is missing
+    else:
+        log.warning("Judge is OFF: rules can block again, and some attacks will be missed")
     if deeper_check.enabled():
         deeper_check.load()
         if deeper_check.MODEL_REVISION == "main":
@@ -49,7 +53,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="promptgate", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="promptgate", version="0.3.0", lifespan=lifespan)
 
 
 def refuse(status: int, error_type: str, message: str, request_id: str) -> JSONResponse:
@@ -63,6 +67,19 @@ def refuse(status: int, error_type: str, message: str, request_id: str) -> JSONR
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/notice")
+async def notice():
+    """What a chat app should show before a session. It doesn't say how we check."""
+    return {"title": "Before you start", "points": [
+        "To keep this system secure, every message is checked before it's answered.",
+        f"Keep messages to {pipeline.MAX_SENTENCES} sentences and {pipeline.MAX_CHARS} characters.",
+        "Ask one thing at a time.",
+        "Don't enter passwords, keys or personal information.",
+        "Longer messages take longer to check.",
+        "Activity may be logged and reviewed.",
+    ]}
 
 
 @app.post("/v1/chat/completions")
@@ -79,6 +96,11 @@ async def chat_completions(request: Request):
     try:
         # The classifier is slow CPU work, so run it off the main event loop.
         result = await run_in_threadpool(assess_messages, body.get("messages", []))
+    except MessageTooLong:
+        log.info("TOO LONG id=%s", request_id)
+        return refuse(400, "message_too_long",
+                      f"Please shorten your message to {pipeline.MAX_SENTENCES} sentences "
+                      f"and {pipeline.MAX_CHARS} characters.", request_id)
     except UnscannableContent:
         log.warning("BLOCKED id=%s reason=unscannable_content", request_id)
         return refuse(400, "unsupported_content", "Only text messages are supported.", request_id)
@@ -89,10 +111,12 @@ async def chat_completions(request: Request):
     # Log rule names and scores, never the message text, which may be sensitive.
     details = (f"id={request_id} threat={result.threat:.2f} rules={result.rule_score:.2f} "
                f"classifier={result.classifier_score:.2f} matched={[f.rule for f in result.findings]}")
+    if result.judge_score is not None:
+        details += f" judge={result.judge_score:.1f}"
     if result.margin is not None:
         details += f" margin={result.margin:+.3f}"
 
-    # "review" means the deeper check was off or couldn't clear the message: block it.
+    # "review" means one layer alone was suspicious. That is enough to stop it.
     if result.action != risk.ALLOW:
         log.warning("BLOCKED action=%s %s", result.action, details)
         return refuse(400, "promptgate_blocked", "Request blocked by promptgate input policy.", request_id)

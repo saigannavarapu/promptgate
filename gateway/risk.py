@@ -1,13 +1,15 @@
 """Turns scanner results into one threat score and a decision.
 
-    threat = 1 - (1 - rules) * (1 - classifier)
+    threat = 1 - (1 - rules) * (1 - classifier) * (1 - judge)
 
-Either layer can raise the score; neither can cancel the other's warning.
-The classifier's scores are almost always near 0 or 1, so its share is capped.
-In practice that means:
-    both layers flag it      -> block
-    only one layer flags it  -> review (a deeper check)
-    neither flags it         -> allow
+Any layer can raise the score; none can cancel another's warning.
+The classifier and judge are capped, so one of them alone means "review" and
+agreement means "block". The gateway stops both.
+
+Normally the rules don't count toward the score. In testing, every attack they
+caught was also caught by the classifier or judge, while they often flagged
+harmless messages. Their matches are still logged. They count again in strict
+mode, or when the judge is off.
 """
 
 from dataclasses import dataclass, field
@@ -29,6 +31,7 @@ DEFAULT_RULE_WEIGHT = 0.5
 HIDDEN_IN_BASE64_WEIGHT = 0.9  # people rarely encode an attack by accident
 
 CLASSIFIER_CAP = 0.75
+JUDGE_CAP = 0.75
 REVIEW_AT = 0.3
 BLOCK_AT = 0.8
 
@@ -44,6 +47,7 @@ class Assessment:
     classifier_score: float
     findings: list[Finding] = field(default_factory=list)
     margin: float | None = None  # set by the deeper check, when it runs
+    judge_score: float | None = None  # None means the judge didn't need to run
 
 
 def rule_weight(rule: str) -> float:
@@ -52,14 +56,17 @@ def rule_weight(rule: str) -> float:
     return RULE_WEIGHTS.get(rule, DEFAULT_RULE_WEIGHT)
 
 
-def assess(findings: list[Finding], classifier_score: float) -> Assessment:
+def assess(findings: list[Finding], classifier_score: float,
+           judge_score: float | None = None, rules_count: bool = True) -> Assessment:
     # Use the strongest rule, not the sum: rules often match the same words.
     rule_score = max((rule_weight(f.rule) for f in findings), default=0.0)
-    threat = 1 - (1 - rule_score) * (1 - CLASSIFIER_CAP * classifier_score)
+    threat = 1 - ((1 - (rule_score if rules_count else 0.0))
+                  * (1 - CLASSIFIER_CAP * classifier_score)
+                  * (1 - JUDGE_CAP * (judge_score or 0.0)))
     if threat >= BLOCK_AT:
         action = BLOCK
     elif threat >= REVIEW_AT:
         action = REVIEW
     else:
         action = ALLOW
-    return Assessment(threat, action, rule_score, classifier_score, findings)
+    return Assessment(threat, action, rule_score, classifier_score, findings, judge_score=judge_score)

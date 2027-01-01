@@ -26,7 +26,12 @@ def main() -> None:
     messages = new_conversation()
     print("Chatting through promptgate. Type /reset for a new conversation, /quit to exit.\n")
 
-    with httpx.Client(timeout=180) as client:
+    with httpx.Client(timeout=300) as client:
+        try:
+            notice = client.get(GATEWAY_URL.split("/v1/")[0] + "/notice").json()
+            print(notice["title"], *(f"  - {point}" for point in notice["points"]), "", sep="\n")
+        except (httpx.RequestError, ValueError, KeyError):
+            print("!! Can't reach promptgate. Is the gateway running on port 8000?\n")
         while True:
             try:
                 text = input("You: ").strip()
@@ -58,6 +63,9 @@ def main() -> None:
             elif data.get("error", {}).get("type") == "promptgate_blocked":
                 print(f"BLOCKED by promptgate (id {data['error']['id']}; see the gateway log)\n")
                 messages.pop()  # blocked messages never become part of the conversation
+            elif data.get("error", {}).get("type") == "message_too_long":
+                print(f"{data['error']['message']}\n")
+                messages.pop()
             else:
                 print(f"!! Error {response.status_code}: {data.get('error', data)}\n")
                 messages.pop()
